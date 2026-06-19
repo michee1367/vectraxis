@@ -1,0 +1,130 @@
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: vectraxis
+spec:
+  mtls:
+    mode: STRICT
+
+---
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: permissive-dev
+  namespace: vectraxis-dev
+spec:
+  mtls:
+    mode: PERMISSIVE
+
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: vectraxis-services
+  namespace: vectraxis
+spec:
+  host: "*.vectraxis.svc.cluster.local"
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    connectionPool:
+      tcp:
+        maxConnections: 1000
+      http:
+        h2UpgradePolicy: UPGRADE
+        http1MaxPendingRequests: 100
+        http2MaxRequests: 1000
+        maxRequestsPerConnection: 100
+
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: vectraxis-api
+  namespace: vectraxis
+spec:
+  hosts:
+    - api.vectraxis.com
+  gateways:
+    - vectraxis-gateway
+  http:
+    - match:
+        - uri:
+            prefix: /api/v1/wallets
+      route:
+        - destination:
+            host: core-service
+            port:
+              number: 8083
+    - match:
+        - uri:
+            prefix: /api/v1/transactions
+      route:
+        - destination:
+            host: transaction-service
+            port:
+              number: 8084
+    - match:
+        - uri:
+            prefix: /api/v1/payments
+      route:
+        - destination:
+            host: payment-service
+            port:
+              number: 8085
+
+---
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: vectraxis-gateway
+  namespace: vectraxis
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 443
+        name: https
+        protocol: HTTPS
+      tls:
+        mode: SIMPLE
+        credentialName: vectraxis-tls-cert
+      hosts:
+        - api.vectraxis.com
+        - auth.vectraxis.com
+
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: deny-internal-from-outside
+  namespace: vectraxis
+spec:
+  selector:
+    matchLabels:
+      app: core-service
+  action: DENY
+  rules:
+    - from:
+        - source:
+            notNamespaces: ["vectraxis"]
+      to:
+        - operation:
+            paths: ["/internal/*"]
+
+---
+apiVersion: security.istio.io/v1beta1
+kind: RequestAuthentication
+metadata:
+  name: jwt-auth
+  namespace: vectraxis
+spec:
+  selector:
+    matchLabels:
+      istio: ingressgateway
+  jwtRules:
+    - issuer: https://auth.vectraxis.com/realms/vectraxis
+      jwksUri: https://auth.vectraxis.com/realms/vectraxis/protocol/openid-connect/certs
+      forwardOriginalToken: true

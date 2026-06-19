@@ -1,0 +1,59 @@
+# ==========================================
+# 1. Étape de Build (Image Maven officielle avec support de cache)
+# ==========================================
+FROM maven:3.9-eclipse-temurin-21-alpine AS builder
+
+WORKDIR /app
+
+# On copie l'arborescence complète des configurations de modules
+COPY pom.xml .
+COPY shared/common-lib/pom.xml shared/common-lib/
+COPY services/core/pom.xml services/core/
+
+# Cache BuildKit : On monte le dossier .m2 en cache persistant sur l'hôte.
+# On utilise 'resolve' à la place de 'go-offline' qui est plus stable et rapide.
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn dependency:resolve-plugins dependency:resolve -B -pl services/core -am \
+    -Dmaven.wagon.http.retryHandler.count=3 \
+    -Dmaven.wagon.http.connectionTimeOut=600000 \
+    -Dmaven.wagon.http.readTimeOut=600000
+
+# Copie du code source complet
+COPY shared/ shared/
+COPY services/core/ services/core/
+
+# Compilation en utilisant le MÊME cache pour éviter les vérifications réseau inutiles.
+# Note : Le correctif du fichier TransactionLimitServiceTest.java doit être appliqué 
+# dans vos sources pour que cette étape de compilation réussisse.
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn package -pl services/core -am -DskipTests -B
+
+# ==========================================
+# 2. Étape de Runtime (Légère, sécurisée et immuable)
+# ==========================================
+FROM eclipse-temurin:21-jre-alpine
+
+# Installation de wget (Healthcheck) et création d'un utilisateur système non-root
+RUN apk add --no-cache wget && \
+    addgroup -S vectraxis && \
+    adduser -S vectraxis -G vectraxis
+
+WORKDIR /app
+
+# Sécurisation du répertoire de travail
+RUN chown vectraxis:vectraxis /app
+
+# Récupération du JAR compilé depuis l'étape précédente
+COPY --from=builder --chown=vectraxis:vectraxis /app/services/core/target/core-*.jar app.jar
+
+# Passage à l'environnement d'exécution sécurisé
+USER vectraxis
+
+EXPOSE 8083
+
+# Healthcheck basé sur Spring Boot Actuator
+HEALTHCHECK --interval=30s --timeout=3s --start-period=40s \
+  CMD wget -qO- http://localhost:8083/actuator/health/liveness || exit 1
+
+# Optimisations JVM pour l'environnement conteneurisé (gestion fine de la RAM)
+ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75", "-Djava.security.egd=file:/dev/./urandom", "-jar", "app.jar"]

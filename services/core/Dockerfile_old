@@ -1,0 +1,31 @@
+# Build stage
+FROM eclipse-temurin:21-jdk-alpine AS builder
+
+WORKDIR /app
+
+COPY pom.xml .
+COPY shared/ shared/
+COPY services/core/ services/core/
+
+RUN apk add --no-cache maven && \
+    mvn package -pl services/core -am -DskipTests -B
+
+# Runtime stage
+FROM eclipse-temurin:21-jre-alpine
+
+RUN apk add --no-cache wget && \
+    addgroup -S vectraxis && \
+    adduser -S vectraxis -G vectraxis
+
+WORKDIR /app
+
+COPY --from=builder /app/services/core/target/*.jar app.jar
+
+USER vectraxis
+
+EXPOSE 8083
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=40s \
+  CMD wget -qO- http://localhost:8083/actuator/health/liveness || exit 1
+
+ENTRYPOINT ["java","-XX:+UseContainerSupport","-XX:MaxRAMPercentage=75","-Djava.security.egd=file:/dev/./urandom","-jar","app.jar"]

@@ -1,0 +1,172 @@
+version: "3.9"
+
+networks:
+  vectraxis-net:
+    driver: bridge
+
+services:
+  # ==========================================================================
+  # 1. Base de données : PostgreSQL (Partagée avec Keycloak & App via le schéma wallets)
+  # ==========================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: vectraxis-db
+    environment:
+      POSTGRES_DB: vectraxis
+      POSTGRES_USER: vectraxis
+      POSTGRES_PASSWORD: vectraxis_secret
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Ton script SQL crée le schéma wallets s'il n'existe pas
+      - ./database/schema/V4__init_schema.sql:/docker-entrypoint-initdb.d/01-init.sql
+    networks:
+      - vectraxis-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vectraxis -d vectraxis"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # 2. Cache & Session : Redis (Sécurisé avec mot de passe)
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: vectraxis-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --requirepass redis_secret --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - vectraxis-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redis_secret", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ==========================================================================
+  # 3. Message Broker : Kafka (Mode KRaft réactivé et corrigé pour l'interne)
+  # ==========================================================================
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: vectraxis-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      #CLUSTER_ID: vectraxis-kafka-cluster-001
+      CLUSTER_ID: uTDiwndWQiW2PPG1PWOwaA
+      
+    networks:
+      - vectraxis-net
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # 4. Gestion d'Identité : Keycloak (Avec auto-import du Realm)
+  # ==========================================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    container_name: vectraxis-auth
+    command: start-dev --import-realm
+    environment:
+      KC_HEALTH_ENABLED: true
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin_secret
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/vectraxis
+      KC_DB_USERNAME: vectraxis
+      KC_DB_PASSWORD: vectraxis_secret
+    volumes:
+      - ./infrastructure/keycloak/vectraxis-realm.json:/opt/keycloak/data/import/vectraxis-realm.json
+    ports:
+      - "8180:8080"
+    networks:
+      - vectraxis-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && cat <&3 | grep -q '200 OK'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # 5. Stockage d'Objets : MinIO (S3 Local)
+  # ==========================================================================
+  minio:
+    image: minio/minio:latest
+    container_name: vectraxis-s3
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin_secret
+    volumes:
+      - minio_data:/data
+    networks:
+      - vectraxis-net
+
+  # ==========================================================================
+  # 6. TON APPLICATION : Core Service (Spring Boot)
+  # ==========================================================================
+  core-service:
+    build:
+      context: .                          # Racine pour copier shared/ et services/
+      dockerfile: services/core/Dockerfile # Chemin vers le Dockerfile cible
+    container_name: vectraxis-core
+    ports:
+      - "8083:8083"
+    environment:
+      - SPRING_PROFILES_ACTIVE=dev
+      
+      # Mapping Database
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=vectraxis
+      - DB_USER=vectraxis
+      - DB_PASSWORD=vectraxis_secret
+      
+      # Mapping Redis (Inclus le mot de passe défini dans ton command)
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=redis_secret # Pense à modifier ton Spring si tu l'utilises
+      
+      # Mapping Kafka (Utilise l'adresse du réseau interne)
+      - KAFKA_BOOTSTRAP=kafka:29092
+      
+      # Mapping Keycloak (Le conteneur valide les jetons via l'URL interne)
+      - KEYCLOAK_ISSUER=http://keycloak:8080/realms/vectraxis
+      
+      - INTERNAL_SERVICE_TOKEN=dev-internal-token
+    networks:
+      - vectraxis-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  minio_data:
